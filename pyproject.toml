@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vision-scrub"
+version = "0.1.0"
+description = "Modular coarse-to-fine video characteristic scrubbing agent (Tier 0/1/2) with Gemini API and local vLLM support"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7.0",
+    "pyyaml>=6.0.1",
+    "numpy>=1.26.0",
+    "opencv-python-headless>=4.10.0",
+    "pillow>=10.3.0",
+    "scenedetect>=0.6.4",
+    "mediapipe>=0.10.14",
+    "scikit-learn>=1.5.0",
+    "joblib>=1.4.0",
+    "google-genai>=1.0.0",
+    "openai>=1.40.0",
+    "typer>=0.12.0",
+    "rich>=13.7.0",
+    "gradio>=5.0.0",
+    "python-dotenv>=1.0.0",
+]
+
+[project.optional-dependencies]
+ml = [
+    "torch>=2.4.0",
+    "torchvision>=0.19.0",
+    "transformers>=4.46.0",
+    "accelerate>=1.0.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+vscrub = "vision_scrub.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vision_scrub"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

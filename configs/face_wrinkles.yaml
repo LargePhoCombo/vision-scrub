@@ -1,0 +1,14 @@
+name: face_wrinkles
+description: "A person's face showing clearly visible facial wrinkles (such as forehead lines, crow's feet around the eyes, or deep expression/smile creases)."
+anchor: face
+temporal_mode: static
+tier: 0
+sample_fps: 2.0
+min_roi_px: 64
+max_keyframes: 4
+pad_seconds: 0.5
+merge_gap_seconds: 1.0
+verifier:
+  provider: gemini
+  model: gemini-3.5-flash-lite
+  min_confidence: 0.65

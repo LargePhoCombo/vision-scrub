@@ -1,0 +1,21 @@
+name: obscure_hand_pose
+description: "A specific custom/obscure hand pose defined by labeled examples."
+anchor: hands
+temporal_mode: dynamic
+tier: 2
+sample_fps: 4.0
+min_roi_px: 56
+max_keyframes: 6
+pad_seconds: 0.5
+merge_gap_seconds: 0.75
+tier2:
+  classifier_path: classifiers/obscure_hand_pose.joblib
+  embedder: auto # uses DINOv2 when torch+transformers installed, else lightweight fallback
+  use_hand_landmarks: true
+  auto_reject_below: 0.15
+  auto_accept_above: 0.92 # set to 1.0 to always double-check positives with VLM
+  auto_distill_fraction: 0.15
+verifier:
+  provider: gemini
+  model: gemini-3.5-flash-lite
+  min_confidence: 0.65
