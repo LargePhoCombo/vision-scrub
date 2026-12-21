@@ -106,7 +106,9 @@ class DINOv2Embedder(BaseEmbedder):
 
         logger.info("Loading DINOv2 embedder %s on %s ...", model_name, self.device)
         self.processor = AutoImageProcessor.from_pretrained(model_name)
-        self.model = AutoModel.from_pretrained(model_name).to(self.device)
+        self.model = AutoModel.from_pretrained(
+            model_name, low_cpu_mem_usage=False
+        ).to(self.device)
         self.model.eval()
 
     def _embed_pils(self, images: list[Image.Image]) -> np.ndarray:

@@ -46,7 +46,9 @@ class GroundingDINOAnchorDetector(BaseAnchorDetector):
 
         logger.info("Loading %s on %s for prompt %r ...", model_id, self.device, self.prompt)
         self.processor = AutoProcessor.from_pretrained(model_id)
-        self.model = AutoModelForZeroShotObjectDetection.from_pretrained(model_id).to(self.device)
+        self.model = AutoModelForZeroShotObjectDetection.from_pretrained(
+            model_id, low_cpu_mem_usage=False
+        ).to(self.device)
         self.model.eval()
 
     def detect(self, frame_bgr: np.ndarray) -> list[Detection]:

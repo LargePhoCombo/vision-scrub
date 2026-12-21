@@ -258,14 +258,25 @@ def build_app(
             "with instant switching between **Gemini API** and a **Dedicated RunPod Pod (vLLM)**."
         )
 
+        # Automatically default to RunPod backend when running on-pod
+        default_backend = (
+            _BACKEND_RUNPOD
+            if (
+                os.getenv("DEFAULT_BACKEND", "").lower() == "runpod"
+                or (os.getenv("VLLM_BASE_URL") and not os.getenv("GEMINI_API_KEY"))
+            )
+            else _BACKEND_GEMINI
+        )
+        is_gemini_default = default_backend == _BACKEND_GEMINI
+
         # Persistent Backend Toggle Header
         with gr.Group():
             backend_mode = gr.Radio(
                 choices=[_BACKEND_GEMINI, _BACKEND_RUNPOD],
-                value=_BACKEND_GEMINI,
+                value=default_backend,
                 label="Verifier Backend",
             )
-            with gr.Row(visible=True) as gemini_row:
+            with gr.Row(visible=is_gemini_default) as gemini_row:
                 gemini_model = gr.Textbox(
                     label="Gemini Model",
                     value=env_gemini_model,
@@ -278,7 +289,7 @@ def build_app(
                     placeholder="Paste key or set in .env",
                     scale=3,
                 )
-            with gr.Row(visible=False) as runpod_row:
+            with gr.Row(visible=not is_gemini_default) as runpod_row:
                 runpod_url = gr.Textbox(
                     label="RunPod vLLM Endpoint URL",
                     value=os.getenv("VLLM_BASE_URL", "https://<pod-id>-8000.proxy.runpod.net/v1"),
