@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Callable
 
 import numpy as np
 
+from vision_scrub.pipeline.dedup import deduplicate_tracklets, fanout_cluster_results
 from vision_scrub.pipeline.embeddings import (
     BaseEmbedder,
     create_embedder,
@@ -87,7 +89,31 @@ def _build_feature_matrix(
     tracklets: list[Tracklet],
     embedder: BaseEmbedder,
     target: TargetSpec,
+    cache_dir: str | Path | None = None,
 ) -> np.ndarray:
+    if not tracklets:
+        return np.zeros((0, 0), dtype=np.float32)
+
+    cache_file: Path | None = None
+    if cache_dir is not None:
+        key_payload = "|".join(
+            [
+                embedder.name,
+                target.temporal_mode,
+                str(target.tier2.use_hand_landmarks),
+                ",".join(t.tracklet_id for t in tracklets),
+            ]
+        )
+        digest = hashlib.sha1(key_payload.encode("utf-8")).hexdigest()[:16]
+        emb_dir = Path(cache_dir) / "embeddings"
+        emb_dir.mkdir(parents=True, exist_ok=True)
+        cache_file = emb_dir / f"{digest}.npy"
+        if cache_file.exists():
+            arr = np.load(cache_file)
+            if arr.shape[0] == len(tracklets):
+                logger.info("Embedding cache HIT: %s (%s)", cache_file.name, arr.shape)
+                return arr
+
     rows = [
         extract_tracklet_feature(
             t,
@@ -97,7 +123,11 @@ def _build_feature_matrix(
         )
         for t in tracklets
     ]
-    return np.stack(rows, axis=0) if rows else np.zeros((0, 0), dtype=np.float32)
+    arr = np.stack(rows, axis=0)
+    if cache_file is not None:
+        np.save(cache_file, arr)
+        logger.info("Saved embedding cache: %s (%s)", cache_file.name, arr.shape)
+    return arr
 
 
 def run_pipeline(
@@ -130,6 +160,23 @@ def run_pipeline(
         return _cb
 
     _check_cancel("startup")
+    if target.two_pass.enabled:
+        from vision_scrub.pipeline.two_pass import run_two_pass_pipeline
+
+        return run_two_pass_pipeline(
+            videos=videos,
+            target=target,
+            cache_dir=cache_dir,
+            output_dir=output_dir,
+            force_extract=force_extract,
+            fast_copy=fast_copy,
+            verifier=verifier,
+            embedder=embedder,
+            classifier=classifier,
+            skip_export=skip_export,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
     video_paths = [Path(v).resolve() for v in videos]
     tier = target.resolved_tier()
     run_id = f"{target.name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
@@ -183,14 +230,94 @@ def run_pipeline(
 
     active_embedder = embedder
     active_classifier = classifier
+    feat_by_id: dict[str, np.ndarray] = {}
+
+    # Optional long-form deduplication before verification
+    clusters: dict[str, list[str]] | None = None
+    verify_pool = observable
+    if target.longform.enabled and len(observable) > 1:
+        _emit(0.34, f"Stage 2/3: Deduplicating {len(observable)} tracklet(s)...")
+        if active_embedder is None:
+            active_embedder = create_embedder(
+                target.tier2.embedder, target.tier2.dinov2_model
+            )
+        dedup_feats = _build_feature_matrix(observable, active_embedder, target, cache_dir=cache_dir)
+        for t, row in zip(observable, dedup_feats):
+            feat_by_id[t.tracklet_id] = row
+        verify_pool, clusters = deduplicate_tracklets(
+            observable,
+            dedup_feats,
+            similarity_threshold=target.longform.dedup_similarity_threshold,
+        )
+        logger.info(
+            "Long-form dedup reduced %d observable tracklet(s) -> %d representative(s) (threshold=%.2f)",
+            len(observable),
+            len(verify_pool),
+            target.longform.dedup_similarity_threshold,
+        )
+
+    def _subset_features(items: list[Tracklet]) -> np.ndarray:
+        if not items:
+            return np.zeros((0, 0), dtype=np.float32)
+        if all(t.tracklet_id in feat_by_id for t in items):
+            return np.stack([feat_by_id[t.tracklet_id] for t in items], axis=0)
+        assert active_embedder is not None
+        return _build_feature_matrix(items, active_embedder, target, cache_dir=cache_dir)
+
+    max_vlm = target.longform.max_vlm_calls if target.longform.enabled else None
+    vlm_used = 0
+
+    def _cap_vlm_batch(items: list[Tracklet], label: str) -> list[Tracklet]:
+        nonlocal vlm_used
+        if max_vlm is None:
+            vlm_used += len(items)
+            return items
+        remaining = max(0, max_vlm - vlm_used)
+        if len(items) > remaining:
+            logger.info(
+                "Long-form max_vlm_calls=%d reached during %s: capping %d -> %d tracklet(s).",
+                max_vlm,
+                label,
+                len(items),
+                remaining,
+            )
+            chosen = items[:remaining]
+            for skipped in items[remaining:]:
+                results_by_id[skipped.tracklet_id] = VerificationResult(
+                    tracklet_id=skipped.tracklet_id,
+                    present=False,
+                    confidence=0.0,
+                    visibility="clear",
+                    rationale=f"skipped_max_vlm_calls ({max_vlm})",
+                    tier_used=tier,
+                    source="tier2_auto_reject",
+                )
+            vlm_used += len(chosen)
+            return chosen
+        vlm_used += len(items)
+        return items
+
+    effective_tier = tier
+    if (
+        tier == 0
+        and target.longform.enabled
+        and len(verify_pool) >= target.longform.auto_distill_min_tracklets
+    ):
+        effective_tier = 2
+        logger.info(
+            "Long-form auto-distill enabled: %d representative(s) >= %d; promoting Tier 0 -> Tier 2.",
+            len(verify_pool),
+            target.longform.auto_distill_min_tracklets,
+        )
 
     # Stage 2: Tier Routing
     _check_cancel("verification")
-    if tier == 0:
-        _emit(0.38, f"Stage 2/3: Verifying {len(observable)} tracklet(s) with VLM...")
+    if effective_tier == 0:
+        batch = _cap_vlm_batch(verify_pool, "tier0")
+        _emit(0.38, f"Stage 2/3: Verifying {len(batch)} tracklet(s) with VLM...")
         results_by_id.update(
             _verify_batch(
-                observable,
+                batch,
                 target,
                 active_verifier,
                 rubric,
@@ -201,26 +328,27 @@ def run_pipeline(
             )
         )
 
-    elif tier == 1:
+    elif effective_tier == 1:
         sims: dict[str, float] = {}
-        if pos_ex and observable:
+        if pos_ex and verify_pool:
             _emit(0.35, "Stage 2/3: Computing exemplar similarity embeddings...")
             if active_embedder is None:
                 active_embedder = create_embedder(
                     target.tier2.embedder, target.tier2.dinov2_model
                 )
             ex_embs = active_embedder.embed_images(pos_ex)
-            for t in observable:
+            for t in verify_pool:
                 sims[t.tracklet_id] = max_exemplar_similarity(t, ex_embs, active_embedder)
             observable_sorted = sorted(
-                observable, key=lambda t: sims.get(t.tracklet_id, 0.0), reverse=True
+                verify_pool, key=lambda t: sims.get(t.tracklet_id, 0.0), reverse=True
             )
         else:
-            observable_sorted = observable
+            observable_sorted = verify_pool
 
-        _emit(0.38, f"Stage 2/3: Verifying {len(observable_sorted)} tracklet(s) with VLM...")
+        batch = _cap_vlm_batch(observable_sorted, "tier1")
+        _emit(0.38, f"Stage 2/3: Verifying {len(batch)} tracklet(s) with VLM...")
         batch_res = _verify_batch(
-            observable_sorted,
+            batch,
             target,
             active_verifier,
             rubric,
@@ -233,8 +361,8 @@ def run_pipeline(
             res.exemplar_similarity = round(sims[tid], 4) if tid in sims else None
             results_by_id[tid] = res
 
-    elif tier == 2:
-        if observable:
+    elif effective_tier == 2:
+        if verify_pool:
             _emit(0.35, "Stage 2/3: Computing embeddings & Tier 2 scores...")
             if active_embedder is None:
                 active_embedder = create_embedder(
@@ -253,20 +381,24 @@ def run_pipeline(
                     active_classifier.cv_f1,
                 )
 
-            to_score = observable
+            to_score = verify_pool
             # Auto-distill if no pre-trained classifier exists
             if active_classifier is None:
                 sample_n = max(
-                    8, int(round(len(observable) * target.tier2.auto_distill_fraction))
+                    8, int(round(len(verify_pool) * target.tier2.auto_distill_fraction))
                 )
-                sample_n = min(sample_n, len(observable))
+                sample_n = min(sample_n, len(verify_pool))
+                if max_vlm is not None:
+                    sample_n = min(sample_n, max_vlm)
                 rng = np.random.default_rng(42)
                 sample_indices = set(
-                    rng.choice(len(observable), size=sample_n, replace=False).tolist()
+                    rng.choice(len(verify_pool), size=sample_n, replace=False).tolist()
                 )
-                sample_tracklets = [observable[i] for i in sorted(sample_indices)]
+                sample_tracklets = _cap_vlm_batch(
+                    [verify_pool[i] for i in sorted(sample_indices)], "auto_distill"
+                )
                 remaining_tracklets = [
-                    observable[i] for i in range(len(observable)) if i not in sample_indices
+                    verify_pool[i] for i in range(len(verify_pool)) if i not in sample_indices
                 ]
 
                 _emit(0.38, f"Stage 2/3: Auto-distilling on {len(sample_tracklets)} sample tracklet(s)...")
@@ -292,7 +424,7 @@ def run_pipeline(
                     n_pos >= target.tier2.min_positive_labels
                     and n_neg >= target.tier2.min_negative_labels
                 ):
-                    X_sample = _build_feature_matrix(sample_tracklets, active_embedder, target)
+                    X_sample = _subset_features(sample_tracklets)
                     active_classifier = Tier2Classifier(
                         embedder_name=active_embedder.name,
                         use_hand_landmarks=target.tier2.use_hand_landmarks,
@@ -307,9 +439,10 @@ def run_pipeline(
                         n_pos,
                         n_neg,
                     )
+                    rem_batch = _cap_vlm_batch(remaining_tracklets, "auto_distill_fallback")
                     results_by_id.update(
                         _verify_batch(
-                            remaining_tracklets,
+                            rem_batch,
                             target,
                             active_verifier,
                             rubric,
@@ -324,7 +457,7 @@ def run_pipeline(
             if active_classifier is not None and to_score:
                 _check_cancel("Tier 2 scoring")
                 _emit(0.52, f"Stage 2/3: Scoring {len(to_score)} tracklet(s) locally with Tier 2 classifier...")
-                X_all = _build_feature_matrix(to_score, active_embedder, target)
+                X_all = _subset_features(to_score)
                 probs = active_classifier.predict_proba(X_all)
                 borderline: list[Tracklet] = []
                 prob_map: dict[str, float] = {}
@@ -358,21 +491,30 @@ def run_pipeline(
                         borderline.append(t)
 
                 if borderline:
-                    _emit(0.58, f"Stage 2/3: Verifying {len(borderline)} borderline tracklet(s) with VLM...")
-                    b_res = _verify_batch(
-                        borderline,
-                        target,
-                        active_verifier,
-                        rubric,
-                        pos_ex,
-                        neg_ex,
-                        on_item_done=_make_verify_cb(0.58, 0.75, label="Borderline"),
-                        cancel_event=cancel_event,
+                    borderline_sorted = sorted(
+                        borderline, key=lambda t: prob_map[t.tracklet_id], reverse=True
                     )
-                    for tid, res in b_res.items():
-                        res.tier2_score = round(prob_map[tid], 4)
-                        res.tier_used = 2
-                        results_by_id[tid] = res
+                    b_batch = _cap_vlm_batch(borderline_sorted, "borderline")
+                    if b_batch:
+                        _emit(0.58, f"Stage 2/3: Verifying {len(b_batch)} borderline tracklet(s) with VLM...")
+                        b_res = _verify_batch(
+                            b_batch,
+                            target,
+                            active_verifier,
+                            rubric,
+                            pos_ex,
+                            neg_ex,
+                            on_item_done=_make_verify_cb(0.58, 0.75, label="Borderline"),
+                            cancel_event=cancel_event,
+                        )
+                        for tid, res in b_res.items():
+                            res.tier2_score = round(prob_map[tid], 4)
+                            res.tier_used = 2
+                            results_by_id[tid] = res
+
+    # Fan out deduplicated cluster results back to all member tracklets
+    if clusters is not None:
+        results_by_id.update(fanout_cluster_results(results_by_id, clusters))
 
     # Stage 3: Boundary Refinement & Clip Export
     _check_cancel("boundary refinement")

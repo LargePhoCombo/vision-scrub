@@ -167,7 +167,7 @@ def _deploy_once(
     return _gql(api_key, mutation, variables)["podFindAndDeployOnDemand"]
 
 
-def deploy(api_key: str, sleep_s: int = 5) -> int:
+def deploy(api_key: str, cloud_type: str = "SECURE", sleep_s: int = 5) -> int:
     env_vars = [
         {"key": "DEFAULT_BACKEND", "value": "runpod"},
         {"key": "VLLM_BASE_URL", "value": "http://127.0.0.1:8000/v1"},
@@ -181,9 +181,8 @@ def deploy(api_key: str, sleep_s: int = 5) -> int:
         env_vars.append({"key": "HF_TOKEN", "value": hf_token})
 
     plan = [
-        (PRIMARY_GPU, "COMMUNITY", 3),
-        (PRIMARY_GPU, "ALL", 3),
-        (FALLBACK_GPU, "ALL", 3),
+        (PRIMARY_GPU, cloud_type, 3),
+        (FALLBACK_GPU, cloud_type, 3),
     ]
     for gpu_id, cloud_type, max_attempts in plan:
         for attempt in range(1, max_attempts + 1):
@@ -226,6 +225,7 @@ def main() -> int:
     parser.add_argument("--status", metavar="POD_ID", help="Show status of a pod.")
     parser.add_argument("--stop", metavar="POD_ID", help="Stop a running pod.")
     parser.add_argument("--terminate", metavar="POD_ID", help="Terminate (delete) a pod.")
+    parser.add_argument("--cloud", default="SECURE", choices=["SECURE", "COMMUNITY", "ALL"], help="RunPod cloud type.")
     args = parser.parse_args()
 
     if args.list:
@@ -240,7 +240,7 @@ def main() -> int:
     if args.terminate:
         terminate_pod(api_key, args.terminate)
         return 0
-    return deploy(api_key)
+    return deploy(api_key, cloud_type=args.cloud)
 
 
 if __name__ == "__main__":

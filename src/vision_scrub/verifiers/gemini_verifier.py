@@ -4,6 +4,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import threading
 import time
 
 from PIL import Image
@@ -11,10 +12,12 @@ from PIL import Image
 from vision_scrub.schemas import TargetSpec, Tracklet, VerifierConfig, VerificationResult, VisualRubric
 from vision_scrub.verifiers.base import (
     BaseVerifier,
+    build_pass1_triage_prompt,
     build_planner_prompt,
     build_verifier_prompt,
     extract_json_dict,
     make_contact_sheet,
+    make_numbered_triage_grid,
 )
 
 logger = logging.getLogger(__name__)
@@ -40,10 +43,25 @@ class GeminiVerifier(BaseVerifier):
         self.model = cfg.model or os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
         self._types = types
         self._client = genai.Client(api_key=api_key)
+        self._rate_lock = threading.Lock()
+        self._last_call_ts = 0.0
+
+    def _wait_for_rate_limit(self) -> None:
+        rpm = self.cfg.requests_per_minute
+        if not rpm or rpm <= 0:
+            return
+        min_interval = 60.0 / float(rpm)
+        with self._rate_lock:
+            now = time.monotonic()
+            wait = min_interval - (now - self._last_call_ts)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_call_ts = time.monotonic()
 
     def _generate_with_retry(self, contents: list, max_retries: int = 5) -> str:
         last_exc: Exception | None = None
         for attempt in range(max_retries):
+            self._wait_for_rate_limit()
             try:
                 resp = self._client.models.generate_content(
                     model=self.model,
@@ -57,18 +75,21 @@ class GeminiVerifier(BaseVerifier):
             except Exception as exc:
                 last_exc = exc
                 msg = str(exc)
+                # Daily quota exhaustion will not recover within short retries
+                if "GenerateRequestsPerDay" in msg:
+                    raise RuntimeError(f"Gemini daily quota exhausted: {msg}") from exc
+                is_rate_limit = ("429" in msg) or ("RESOURCE_EXHAUSTED" in msg)
                 # Do not waste retries on non-transient client/auth/model errors
-                if any(
-                    tok in msg
-                    for tok in (
-                        "404",
-                        "NOT_FOUND",
-                        "401",
-                        "UNAUTHENTICATED",
-                        "403",
-                        "PERMISSION_DENIED",
-                        "400",
-                        "INVALID_ARGUMENT",
+                if not is_rate_limit and (
+                    re.search(r"(?:'code':\s*|HTTP/1\.[01]\s+)(?:400|401|403|404)\b", msg)
+                    or any(
+                        tok in msg
+                        for tok in (
+                            "NOT_FOUND",
+                            "UNAUTHENTICATED",
+                            "PERMISSION_DENIED",
+                            "INVALID_ARGUMENT",
+                        )
                     )
                 ):
                     raise RuntimeError(f"Gemini call failed (non-retryable): {msg}") from exc
@@ -141,6 +162,18 @@ class GeminiVerifier(BaseVerifier):
 
         raw = self._generate_with_retry(contents)
         return self._parse_verification(tracklet.tracklet_id, raw, target.resolved_tier())
+
+    def triage_grid(
+        self,
+        target: TargetSpec,
+        items: list[tuple[int, str, float]],
+    ) -> tuple[set[int], dict[int, str]]:
+        if not items:
+            return set(), {}
+        grid = make_numbered_triage_grid(items)
+        prompt = build_pass1_triage_prompt(target, len(items))
+        raw = self._generate_with_retry([prompt, grid])
+        return self._parse_triage_grid(raw, {num for num, _, _ in items})
 
     def health_check(self) -> tuple[bool, str]:
         try:

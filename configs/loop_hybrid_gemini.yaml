@@ -1,0 +1,19 @@
+# Automated improvement loop config (Hybrid Gemini API + 50 GB local storage + checkpoint every 3 iterations)
+mode: local # switch to "runpod_ssh" when running on a RunPod GPU pod
+target_config: configs/longform_hybrid_gemini.yaml
+videos:
+  - input/sample.mp4
+ground_truth: null # e.g. configs/ground_truth.yaml
+runs_dir: runs
+cache_dir: cache
+outputs_dir: outputs
+checkpoint_every: 3
+max_storage_gb: 50.0
+
+runpod:
+  host: "" # e.g. 194.68.245.12
+  port: 22
+  user: root
+  key_path: ~/.ssh/id_ed25519
+  remote_dir: /workspace/vision-scrub
+  # auto_stop_pod_id: "" # optional: auto-stop RunPod pod after each checkpoint report

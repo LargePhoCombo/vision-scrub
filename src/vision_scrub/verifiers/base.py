@@ -70,6 +70,56 @@ def make_contact_sheet(
     return sheet
 
 
+def make_numbered_triage_grid(
+    items: list[tuple[int, str, float]],
+    tile_size: int = 240,
+) -> Image.Image:
+    """Stitch candidate crops into a numbered, timestamped contact-sheet grid for Pass 1 triage."""
+    if not items:
+        return Image.new("RGB", (tile_size, tile_size), (0, 0, 0))
+
+    label_h = 28
+    tiles: list[Image.Image] = []
+    for tile_num, path, ts in items:
+        img = Image.open(path).convert("RGB")
+        img.thumbnail((tile_size, tile_size))
+        canvas = Image.new("RGB", (tile_size, tile_size + label_h), (24, 24, 24))
+        ox = (tile_size - img.width) // 2
+        oy = (tile_size - img.height) // 2
+        canvas.paste(img, (ox, oy))
+        draw = ImageDraw.Draw(canvas)
+        draw.rectangle([0, tile_size, tile_size, tile_size + label_h], fill=(10, 10, 10))
+        draw.text((8, tile_size + 7), f"#{tile_num}   {ts:.2f}s", fill=(255, 220, 80))
+        tiles.append(canvas)
+
+    n = len(tiles)
+    cols = 2 if n <= 4 else (3 if n <= 9 else 4)
+    rows = (n + cols - 1) // cols
+    pad = 4
+    sheet_w = cols * tile_size + (cols - 1) * pad
+    sheet_h = rows * (tile_size + label_h) + (rows - 1) * pad
+    sheet = Image.new("RGB", (sheet_w, sheet_h), (55, 55, 55))
+    for i, tile in enumerate(tiles):
+        r, c = divmod(i, cols)
+        sheet.paste(tile, (c * (tile_size + pad), r * (tile_size + label_h + pad)))
+    return sheet
+
+
+def build_pass1_triage_prompt(target: TargetSpec, num_tiles: int) -> str:
+    return (
+        "You are performing a FAST HIGH-RECALL PASS 1 TRIAGE on a video contact sheet.\n"
+        f"Target characteristic: {target.description}\n"
+        f"Anchor region: {target.anchor}\n"
+        f"The image shows {num_tiles} numbered tiles (#1 through #{num_tiles}), each labeled with its number and timestamp.\n\n"
+        "Instructions:\n"
+        "- Flag EVERY tile that MIGHT possibly show the target characteristic.\n"
+        "- Err strongly on the side of HIGH RECALL: include maybes, brief glances, small details, or slightly blurry tiles.\n"
+        "- Only omit a tile if the target characteristic is clearly NOT present.\n"
+        "- Respond ONLY with valid JSON:\n"
+        '{"flagged_tiles": [1, 3], "reasons": {"1": "short reason", "3": "short reason"}}'
+    )
+
+
 def image_to_jpeg_bytes(img: Image.Image, quality: int = 90) -> bytes:
     buf = io.BytesIO()
     img.convert("RGB").save(buf, format="JPEG", quality=quality)
@@ -166,6 +216,40 @@ class BaseVerifier(ABC):
     def health_check(self) -> tuple[bool, str]:
         """Verify connectivity, multimodal image support, and JSON output."""
 
+    def triage_grid(
+        self,
+        target: TargetSpec,
+        items: list[tuple[int, str, float]],
+    ) -> tuple[set[int], dict[int, str]]:
+        """Pass 1 high-recall triage on a numbered contact sheet."""
+        return {num for num, _, _ in items}, {}
+
+    def _parse_triage_grid(
+        self, raw_text: str, valid_nums: set[int]
+    ) -> tuple[set[int], dict[int, str]]:
+        data = extract_json_dict(raw_text)
+        flagged: set[int] = set()
+        raw_flagged = data.get("flagged_tiles", [])
+        if isinstance(raw_flagged, list):
+            for item in raw_flagged:
+                try:
+                    num = int(str(item).lstrip("#").strip())
+                    if num in valid_nums:
+                        flagged.add(num)
+                except (TypeError, ValueError):
+                    continue
+        reasons: dict[int, str] = {}
+        raw_reasons = data.get("reasons", {})
+        if isinstance(raw_reasons, dict):
+            for k, v in raw_reasons.items():
+                try:
+                    num = int(str(k).lstrip("#").strip())
+                    if num in valid_nums:
+                        reasons[num] = str(v).strip()
+                except (TypeError, ValueError):
+                    continue
+        return flagged, reasons
+
     def _parse_verification(
         self, tracklet_id: str, raw_text: str, tier_used: int
     ) -> VerificationResult:
@@ -232,6 +316,27 @@ class MockVerifier(BaseVerifier):
             tier_used=target.resolved_tier(),
             source="vlm",
         )
+
+    def triage_grid(
+        self,
+        target: TargetSpec,
+        items: list[tuple[int, str, float]],
+    ) -> tuple[set[int], dict[int, str]]:
+        """Lenient Pass 1 mock triage using red-dominance ratio (>= 0.06)."""
+        self.calls += 1
+        flagged: set[int] = set()
+        reasons: dict[int, str] = {}
+        for num, path, _ in items:
+            img = cv2.imread(path)
+            if img is None or img.size == 0:
+                continue
+            b, g, r = cv2.split(img.astype(np.float32))
+            red_mask = (r > 140) & (r - g > 60) & (r - b > 60)
+            ratio = float(np.mean(red_mask))
+            if ratio >= 0.06:
+                flagged.add(num)
+                reasons[num] = f"mock_triage_red_ratio={ratio:.3f}"
+        return flagged, reasons
 
     def health_check(self) -> tuple[bool, str]:
         return True, "MockVerifier ready (no external model configured)."

@@ -19,10 +19,12 @@ from vision_scrub.pipeline.tier2_trainer import Tier2Classifier
 from vision_scrub.schemas import (
     ExemplarConfig,
     JobCancelledError,
+    LongFormConfig,
     RunManifest,
     TargetSpec,
     Tier2Config,
     Tracklet,
+    TwoPassConfig,
     VerifierConfig,
 )
 from vision_scrub.verifiers import create_verifier
@@ -392,6 +394,26 @@ def build_app(
                 with gr.Row():
                     t1_sbs = gr.Checkbox(value=True, label="Export Side-by-Side Close-Up Video (*_sbs.mp4)")
                     t1_force = gr.Checkbox(value=False, label="Force Re-Extract (ignore cache)")
+                    t1_two_pass = gr.Checkbox(
+                        value=False,
+                        label="Two-Pass Mode (Coarse -> Fine for Long / Brief-Event Videos)",
+                    )
+
+                with gr.Accordion("Two-Pass Settings (Pass 1 Micro-Window Triage -> Pass 2 Dense Burst)", open=False):
+                    with gr.Row():
+                        t1_p1_fps = gr.Slider(0.5, 6.0, value=2.0, step=0.5, label="Pass 1 Triage FPS")
+                        t1_p2_fps = gr.Slider(2.0, 12.0, value=6.0, step=1.0, label="Pass 2 Burst FPS")
+                        t1_win_s = gr.Slider(0.5, 5.0, value=2.0, step=0.5, label="Micro-Window (s)")
+                    with gr.Row():
+                        t1_win_ov = gr.Slider(0.0, 2.0, value=0.5, step=0.25, label="Window Overlap (s)")
+                        t1_grid_size = gr.Slider(4, 16, value=9, step=1, label="Pass 1 Grid Size (Tier 0)")
+                    with gr.Row():
+                        t1_longform = gr.Checkbox(
+                            value=False,
+                            label="Long-Form Mode (inline shot detect + dedup + VLM cap)",
+                        )
+                        t1_dedup_thresh = gr.Slider(0.80, 0.99, value=0.92, step=0.01, label="Dedup Similarity")
+                        t1_max_vlm = gr.Number(value=0, precision=0, label="Max VLM Calls (0 = unlimited)")
 
                 with gr.Accordion("Tier 1 Options — Visual Exemplars (1–5 reference images)", open=False):
                     with gr.Row():
@@ -418,10 +440,10 @@ def build_app(
 
                 def _load_t1_preset(label: str | None):
                     if not label:
-                        return (gr.update(),) * 12
+                        return (gr.update(),) * 21
                     spec = discover_presets(out_path).get(label)
                     if spec is None:
-                        return (gr.update(),) * 12
+                        return (gr.update(),) * 21
                     ui_anchor, ov_prompt = _split_anchor_for_ui(spec.anchor)
                     clf_choices = _list_classifiers(clf_path)
                     clf_val = spec.tier2.classifier_path if spec.tier2.classifier_path in clf_choices else (
@@ -444,6 +466,15 @@ def build_app(
                         gr.update(choices=clf_choices, value=clf_val),
                         spec.tier2.auto_reject_below,
                         spec.tier2.auto_accept_above,
+                        spec.two_pass.enabled,
+                        spec.two_pass.pass1_fps,
+                        spec.two_pass.pass2_fps,
+                        spec.two_pass.window_seconds,
+                        spec.two_pass.window_overlap_seconds,
+                        spec.two_pass.grid_size,
+                        spec.longform.enabled,
+                        spec.longform.dedup_similarity_threshold,
+                        spec.longform.max_vlm_calls or 0,
                     )
 
                 def _refresh_t1_presets():
@@ -457,6 +488,8 @@ def build_app(
                         t1_name, t1_desc, t1_anchor, t1_open_vocab,
                         t1_tier, t1_temporal, t1_fps, t1_min_conf, t1_sbs,
                         t1_clf_dd, t1_reject, t1_accept,
+                        t1_two_pass, t1_p1_fps, t1_p2_fps, t1_win_s, t1_win_ov, t1_grid_size,
+                        t1_longform, t1_dedup_thresh, t1_max_vlm,
                     ],
                 )
 
@@ -483,6 +516,8 @@ def build_app(
                     mode, g_model, g_key, rp_url, rp_model, rp_key,
                     path_text, uploads, name, desc, anchor, ov_prompt,
                     tier_str, temporal, fps, min_conf, sbs, force,
+                    tp_enabled, p1_fps, p2_fps, win_s, win_ov, grid_sz,
+                    lf_enabled, dedup_thresh, max_vlm,
                     pos_ex_files, neg_ex_files, clf_file, reject_b, accept_a,
                     progress=gr.Progress(track_tqdm=False),
                 ):
@@ -520,6 +555,19 @@ def build_app(
                                 auto_accept_above=float(accept_a),
                             ),
                             verifier=v_cfg,
+                            two_pass=TwoPassConfig(
+                                enabled=bool(tp_enabled),
+                                pass1_fps=float(p1_fps),
+                                pass2_fps=float(p2_fps),
+                                window_seconds=float(win_s),
+                                window_overlap_seconds=float(win_ov),
+                                grid_size=int(grid_sz),
+                            ),
+                            longform=LongFormConfig(
+                                enabled=bool(lf_enabled),
+                                dedup_similarity_threshold=float(dedup_thresh),
+                                max_vlm_calls=int(max_vlm) if (max_vlm and int(max_vlm) > 0) else None,
+                            ),
                         )
                         manifest = run_pipeline(
                             videos=videos,
@@ -534,10 +582,16 @@ def build_app(
                         choices = [c.clip_id for c in manifest.clips]
                         first_id = choices[0] if choices else None
                         vpath, info, _ = _pick_clip_video(manifest, first_id, "Side-by-Side" if sbs else "Normal")
+                        tp_note = (
+                            f" | Two-Pass: `{manifest.pass1_windows_count}` candidate window(s), "
+                            f"`{len(manifest.near_misses)}` near-miss(es)"
+                            if manifest.two_pass_used
+                            else ""
+                        )
                         status = (
                             f"**Done!** Run `{manifest.run_id}` | Backend: `{v_cfg.provider}` (`{v_cfg.model}`) | "
-                            f"Tracklets: `{manifest.total_tracklets}` (`{manifest.verified_positive_tracklets}` positive) | "
-                            f"Clips exported: **`{len(manifest.clips)}`**"
+                            f"Tracklets: `{manifest.total_tracklets}` (`{manifest.verified_positive_tracklets}` positive)"
+                            f"{tp_note} | Clips exported: **`{len(manifest.clips)}`**"
                         )
                         return (
                             manifest,
@@ -559,6 +613,8 @@ def build_app(
                         backend_mode, gemini_model, gemini_api_key, runpod_url, runpod_model, runpod_api_key,
                         t1_path_input, t1_uploads, t1_name, t1_desc, t1_anchor, t1_open_vocab,
                         t1_tier, t1_temporal, t1_fps, t1_min_conf, t1_sbs, t1_force,
+                        t1_two_pass, t1_p1_fps, t1_p2_fps, t1_win_s, t1_win_ov, t1_grid_size,
+                        t1_longform, t1_dedup_thresh, t1_max_vlm,
                         t1_pos_ex, t1_neg_ex, t1_clf_dd, t1_reject, t1_accept,
                     ],
                     outputs=[tab1_manifest_state, t1_status, t1_table, t1_clip_dd, t1_video, t1_clip_info, t1_preset_dd],
@@ -901,30 +957,51 @@ def build_app(
                     t3_video = gr.Video(label="Clip Player", scale=3)
                     t3_evidence = gr.Gallery(label="Evidence Crops", columns=2, height=300, scale=1)
                 t3_clip_info = gr.Markdown("")
+                with gr.Accordion("Pass 1 Near-Misses (Recall Audit)", open=False):
+                    t3_near_misses = gr.Gallery(
+                        label="Top Rejected Pass 1 Crops (audit for brief missed events)",
+                        columns=5,
+                        height=240,
+                    )
+
+                def _near_miss_gallery(manifest: RunManifest) -> list[tuple[str, str]]:
+                    items: list[tuple[str, str]] = []
+                    for nm in manifest.near_misses:
+                        if Path(nm.crop_path).exists():
+                            caption = f"{nm.start_ts:.2f}s-{nm.end_ts:.2f}s | s={nm.score:.2f}"
+                            items.append((nm.crop_path, caption))
+                    return items
 
                 def _load_run(run_id: str | None, view_mode: str):
                     if not run_id:
-                        return None, "No saved runs found yet.", [], gr.update(choices=[], value=None), None, "", []
+                        return None, "No saved runs found yet.", [], gr.update(choices=[], value=None), None, "", [], []
                     mpath = out_path / run_id / "manifest.json"
                     if not mpath.exists():
-                        return None, f"Manifest not found: `{mpath}`", [], gr.update(choices=[], value=None), None, "", []
+                        return None, f"Manifest not found: `{mpath}`", [], gr.update(choices=[], value=None), None, "", [], []
                     manifest = RunManifest.model_validate_json(mpath.read_text(encoding="utf-8"))
+                    tp_note = (
+                        f" | **Two-Pass:** `{manifest.pass1_windows_count}` candidate window(s), "
+                        f"`{len(manifest.near_misses)}` near-miss(es)"
+                        if manifest.two_pass_used
+                        else ""
+                    )
                     summary = (
                         f"**Run:** `{manifest.run_id}` | **Target:** `{manifest.target_name}` (Tier {manifest.tier_used}, `{manifest.anchor}`) | "
-                        f"**Tracklets:** `{manifest.total_tracklets}` (`{manifest.verified_positive_tracklets}` positive) | "
-                        f"**Clips:** `{len(manifest.clips)}`"
+                        f"**Tracklets:** `{manifest.total_tracklets}` (`{manifest.verified_positive_tracklets}` positive)"
+                        f"{tp_note} | **Clips:** `{len(manifest.clips)}`"
                     )
                     rows = _manifest_to_table(manifest)
                     choices = [c.clip_id for c in manifest.clips]
                     first_id = choices[0] if choices else None
                     vpath, info, crops = _pick_clip_video(manifest, first_id, view_mode)
-                    return manifest, summary, rows, gr.update(choices=choices, value=first_id), vpath, info, crops
+                    nm_items = _near_miss_gallery(manifest)
+                    return manifest, summary, rows, gr.update(choices=choices, value=first_id), vpath, info, crops, nm_items
 
                 def _refresh_runs(view_mode: str):
                     runs = _list_runs(out_path)
                     first = runs[0] if runs else None
-                    manifest, summary, rows, clip_upd, vpath, info, crops = _load_run(first, view_mode)
-                    return gr.update(choices=runs, value=first), manifest, summary, rows, clip_upd, vpath, info, crops
+                    manifest, summary, rows, clip_upd, vpath, info, crops, nm_items = _load_run(first, view_mode)
+                    return gr.update(choices=runs, value=first), manifest, summary, rows, clip_upd, vpath, info, crops, nm_items
 
                 def _update_t3_preview(manifest: RunManifest | None, clip_id: str | None, view_mode: str):
                     if manifest is None:
@@ -934,12 +1011,12 @@ def build_app(
                 t3_refresh.click(
                     _refresh_runs,
                     inputs=[t3_view_mode],
-                    outputs=[t3_run_dd, tab3_manifest_state, t3_summary, t3_table, t3_clip_dd, t3_video, t3_clip_info, t3_evidence],
+                    outputs=[t3_run_dd, tab3_manifest_state, t3_summary, t3_table, t3_clip_dd, t3_video, t3_clip_info, t3_evidence, t3_near_misses],
                 )
                 t3_run_dd.change(
                     _load_run,
                     inputs=[t3_run_dd, t3_view_mode],
-                    outputs=[tab3_manifest_state, t3_summary, t3_table, t3_clip_dd, t3_video, t3_clip_info, t3_evidence],
+                    outputs=[tab3_manifest_state, t3_summary, t3_table, t3_clip_dd, t3_video, t3_clip_info, t3_evidence, t3_near_misses],
                 )
                 t3_clip_dd.change(
                     _update_t3_preview,
@@ -955,7 +1032,7 @@ def build_app(
                 demo.load(
                     _load_run,
                     inputs=[t3_run_dd, t3_view_mode],
-                    outputs=[tab3_manifest_state, t3_summary, t3_table, t3_clip_dd, t3_video, t3_clip_info, t3_evidence],
+                    outputs=[tab3_manifest_state, t3_summary, t3_table, t3_clip_dd, t3_video, t3_clip_info, t3_evidence, t3_near_misses],
                 )
 
     return demo

@@ -41,6 +41,10 @@ def run(
     force_extract: Annotated[bool, typer.Option("--force-extract", help="Ignore tracklet cache.")] = False,
     fast_copy: Annotated[bool, typer.Option("--fast-copy", help="Use ffmpeg -c copy instead of frame-accurate encode.")] = False,
     no_side_by_side: Annotated[bool, typer.Option("--no-side-by-side", help="Skip rendering side-by-side close-up crop videos.")] = False,
+    two_pass: Annotated[bool, typer.Option("--two-pass", help="Enable Two-Pass (Coarse -> Fine + micro-windows) mode.")] = False,
+    pass1_fps: Annotated[float | None, typer.Option("--pass1-fps", help="Pass 1 triage FPS (implies --two-pass settings).")] = None,
+    pass2_fps: Annotated[float | None, typer.Option("--pass2-fps", help="Pass 2 dense burst FPS.")] = None,
+    window_seconds: Annotated[float | None, typer.Option("--window-seconds", help="Pass 1 micro-window length (seconds).")] = None,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logs.")] = False,
 ) -> None:
     """Run end-to-end video scrubbing and export matching clips + manifest.json."""
@@ -48,6 +52,14 @@ def run(
     target = TargetSpec.from_yaml(config)
     if no_side_by_side:
         target.side_by_side_crop = False
+    if two_pass:
+        target.two_pass.enabled = True
+    if pass1_fps is not None:
+        target.two_pass.pass1_fps = pass1_fps
+    if pass2_fps is not None:
+        target.two_pass.pass2_fps = pass2_fps
+    if window_seconds is not None:
+        target.two_pass.window_seconds = window_seconds
     manifest = run_pipeline(
         videos=videos,
         target=target,
@@ -57,11 +69,17 @@ def run(
         fast_copy=fast_copy,
     )
 
+    tp_info = (
+        f" | Two-Pass: {manifest.pass1_windows_count} candidate window(s), "
+        f"{len(manifest.near_misses)} near-miss(es)"
+        if manifest.two_pass_used
+        else ""
+    )
     console.print(
         f"\n[bold green]Done![/bold green] Target: [cyan]{manifest.target_name}[/cyan] "
         f"(Tier {manifest.tier_used}) | Tracklets: {manifest.total_tracklets} "
-        f"({manifest.observable_tracklets} observable, {manifest.verified_positive_tracklets} positive) "
-        f"| Clips exported: [bold]{len(manifest.clips)}[/bold]"
+        f"({manifest.observable_tracklets} observable, {manifest.verified_positive_tracklets} positive)"
+        f"{tp_info} | Clips exported: [bold]{len(manifest.clips)}[/bold]"
     )
 
     if manifest.clips:
@@ -169,6 +187,39 @@ def health(
     else:
         console.print(f"[bold red]FAIL:[/bold red] {msg}")
         raise typer.Exit(code=1)
+
+
+@app.command("eval")
+def eval_cmd(
+    manifest_path: Annotated[Path, typer.Argument(help="Path to manifest.json to score.")],
+    ground_truth: Annotated[Path, typer.Option("--ground-truth", "-g", help="Ground truth YAML/JSON file.")],
+    iou: Annotated[float, typer.Option("--iou", help="IoU threshold for a True Positive.")] = 0.5,
+) -> None:
+    """Score a RunManifest against ground-truth intervals (Precision, Recall, F1, boundary drift)."""
+    from vision_scrub.eval.benchmark import evaluate_manifest, load_ground_truth
+    from vision_scrub.schemas import RunManifest
+
+    manifest = RunManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
+    gt = load_ground_truth(ground_truth)
+    metrics = evaluate_manifest(manifest, gt, iou_threshold=iou)
+    console.print_json(metrics.model_dump_json(indent=2))
+
+
+@app.command("loop")
+def loop_cmd(
+    config: Annotated[Path, typer.Option("--config", "-c", help="Path to LoopConfig YAML.")] = Path("configs/loop_hybrid_gemini.yaml"),
+    iterations: Annotated[int | None, typer.Option("--iterations", "-n", help="Override checkpoint_every iterations.")] = None,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v")] = False,
+) -> None:
+    """Run a checkpointed batch of vscrub iterations (default: 3) and generate a comparison report."""
+    _setup_logging(verbose)
+    from vision_scrub.loop.config import LoopConfig
+    from vision_scrub.loop.runner import run_loop_batch
+
+    loop_cfg = LoopConfig.from_yaml(config)
+    results, report_path = run_loop_batch(loop_cfg, iterations=iterations)
+    console.print(f"[bold green]Checkpoint reached[/bold green] after {len(results)} iteration(s).")
+    console.print(f"Report written to: [cyan]{report_path}[/cyan]")
 
 
 if __name__ == "__main__":

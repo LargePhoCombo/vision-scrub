@@ -35,8 +35,18 @@ def _make_cache_key(
     sample_fps: float,
     min_roi_px: int,
     max_keyframes: int,
+    max_tracklet_seconds: float | None = None,
+    overlap_seconds: float = 0.0,
+    time_windows: list[tuple[float, float]] | None = None,
 ) -> str:
-    raw = f"{video_hash}|{anchor}|{temporal_mode}|{sample_fps:.2f}|{min_roi_px}|{max_keyframes}"
+    win_tag = ""
+    if time_windows is not None:
+        win_str = ";".join(f"{s:.2f}-{e:.2f}" for s, e in time_windows)
+        win_tag = f"|w={hashlib.sha1(win_str.encode('utf-8')).hexdigest()[:8]}"
+    slice_tag = ""
+    if max_tracklet_seconds is not None:
+        slice_tag = f"|ms={max_tracklet_seconds:.2f}|ov={overlap_seconds:.2f}"
+    raw = f"{video_hash}|{anchor}|{temporal_mode}|{sample_fps:.2f}|{min_roi_px}|{max_keyframes}{slice_tag}{win_tag}"
     safe_anchor = "".join(c if c.isalnum() or c == "_" else "_" for c in anchor)[:28]
     digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:10]
     return f"{video_hash}_{safe_anchor}_{digest}"
@@ -69,7 +79,7 @@ def detect_shots(video_path: Path, duration_s: float, threshold: float = 27.0) -
         video = open_video(str(video_path))
         manager = SceneManager()
         manager.add_detector(ContentDetector(threshold=threshold))
-        manager.detect_scenes(video=video, show_progress=False)
+        manager.detect_scenes(video=video, frame_skip=2, show_progress=False)
         scenes = manager.get_scene_list()
         if scenes:
             return [(s[0].get_seconds(), s[1].get_seconds()) for s in scenes]
@@ -136,6 +146,50 @@ def _select_keyframes(
     return sorted(top, key=lambda o: o.timestamp)
 
 
+def _slice_track_into_micro_windows(
+    trk: _ActiveTrack,
+    window_s: float,
+    overlap_s: float,
+    next_id_start: int,
+) -> tuple[list[_ActiveTrack], int]:
+    """Slice a long track into overlapping short micro-windows so brief traits aren't averaged away."""
+    if not trk.observations:
+        return [], next_id_start
+    obs_sorted = sorted(trk.observations, key=lambda o: o.timestamp)
+    t_start = obs_sorted[0].timestamp
+    t_end = obs_sorted[-1].timestamp
+    if (t_end - t_start) <= window_s or len(obs_sorted) <= 2:
+        return [trk], next_id_start
+
+    stride = max(0.25, window_s - max(0.0, overlap_s))
+    slices: list[_ActiveTrack] = []
+    cur = t_start
+    tid = next_id_start
+    while cur <= t_end + 1e-6:
+        win_end = cur + window_s
+        sub_obs = [o for o in obs_sorted if cur <= o.timestamp <= win_end]
+        if sub_obs:
+            if not (
+                slices
+                and [o.frame_index for o in slices[-1].observations] == [o.frame_index for o in sub_obs]
+            ):
+                slices.append(
+                    _ActiveTrack(
+                        track_id=tid,
+                        shot_id=trk.shot_id,
+                        last_bbox=sub_obs[-1].bbox,
+                        last_sample_idx=trk.last_sample_idx,
+                        observations=sub_obs,
+                    )
+                )
+                tid += 1
+        if win_end >= t_end - 1e-6:
+            break
+        cur += stride
+
+    return (slices if slices else [trk]), tid
+
+
 def extract_video_tracklets(
     video_path: str | Path,
     target: TargetSpec,
@@ -145,8 +199,11 @@ def extract_video_tracklets(
     iou_threshold: float = 0.25,
     max_missed_samples: int = 2,
     cancel_event: threading.Event | None = None,
+    time_windows: list[tuple[float, float]] | None = None,
+    max_tracklet_seconds: float | None = None,
+    overlap_seconds: float = 0.0,
 ) -> list[Tracklet]:
-    """Extract and cache anchor tracklets from a single video."""
+    """Extract and cache anchor tracklets from a single video (or subset of time_windows)."""
     if cancel_event is not None and cancel_event.is_set():
         raise JobCancelledError("Job cancelled before tracklet extraction.")
     vpath = Path(video_path).resolve()
@@ -161,6 +218,9 @@ def extract_video_tracklets(
         sample_fps=target.sample_fps,
         min_roi_px=target.min_roi_px,
         max_keyframes=target.max_keyframes,
+        max_tracklet_seconds=max_tracklet_seconds,
+        overlap_seconds=overlap_seconds,
+        time_windows=time_windows,
     )
     tracklet_root = Path(cache_dir) / "tracklets" / cache_key
     manifest_file = tracklet_root / "manifest.json"
@@ -170,9 +230,20 @@ def extract_video_tracklets(
         raw = json.loads(manifest_file.read_text(encoding="utf-8"))
         return [Tracklet.model_validate(item) for item in raw]
 
-    logger.info("Extracting tracklets for %s (anchor=%s, fps=%.2f)", vpath.name, target.anchor, target.sample_fps)
+    logger.info("Extracting tracklets for %s (anchor=%s, fps=%.2f, longform=%s)", vpath.name, target.anchor, target.sample_fps, target.longform.enabled)
     fps, frame_count, duration_s, img_w, img_h = get_video_info(vpath)
-    shots = detect_shots(vpath, duration_s)
+    if time_windows is not None:
+        inline_shot_detect = False
+        shots = [
+            (max(0.0, s), min(duration_s, e) if duration_s > 0 else e)
+            for s, e in time_windows
+            if e > s
+        ]
+        if not shots:
+            return []
+    else:
+        inline_shot_detect = target.longform.enabled
+        shots = [(0.0, max(0.0, duration_s))] if inline_shot_detect else detect_shots(vpath, duration_s)
 
     owns_detector = detector is None
     active_detector = detector if detector is not None else create_anchor_detector(target.anchor)
@@ -182,31 +253,84 @@ def extract_video_tracklets(
     finished_tracks: list[_ActiveTrack] = []
     next_track_id = 0
 
+    ctx_scale = 2.4 if target.temporal_mode == "dynamic" else 1.8
+    max_detect_w = 960
+    prev_thumb: np.ndarray | None = None
+    inline_shot_id = 0
+    total_sampled = 0
+
     try:
         for shot_id, (shot_start, shot_end) in enumerate(shots):
-            start_frame = max(0, int(round(shot_start * fps)))
+            start_frame = 0 if inline_shot_detect else max(0, int(round(shot_start * fps)))
             end_frame = min(frame_count - 1, int(round(shot_end * fps))) if frame_count > 0 else start_frame
             active_tracks: list[_ActiveTrack] = []
             sample_idx = 0
+            current_shot_id = inline_shot_id if inline_shot_detect else shot_id
 
-            cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+            if not inline_shot_detect:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
             frame_idx = start_frame
             while frame_idx <= end_frame:
-                ok, frame_bgr = cap.read()
-                if not ok:
+                if not cap.grab():
                     break
                 if (frame_idx - start_frame) % step == 0:
+                    ok, frame_bgr = cap.retrieve()
+                    if not ok:
+                        break
                     if cancel_event is not None and cancel_event.is_set():
                         raise JobCancelledError("Job cancelled during tracklet extraction.")
+                    if inline_shot_detect:
+                        thumb = cv2.cvtColor(
+                            cv2.resize(frame_bgr, (64, 36), interpolation=cv2.INTER_AREA),
+                            cv2.COLOR_BGR2GRAY,
+                        )
+                        if prev_thumb is not None:
+                            diff = float(np.mean(np.abs(thumb.astype(np.float32) - prev_thumb.astype(np.float32))))
+                            if diff > 32.0:
+                                finished_tracks.extend(active_tracks)
+                                active_tracks = []
+                                inline_shot_id += 1
+                                current_shot_id = inline_shot_id
+                        prev_thumb = thumb
                     ts = frame_idx / fps if fps > 0 else 0.0
-                    detections: list[Detection] = active_detector.detect(frame_bgr)
+                    if img_w > max_detect_w:
+                        scale = max_detect_w / float(img_w)
+                        det_w = max_detect_w
+                        det_h = max(1, int(round(img_h * scale)))
+                        detect_frame = cv2.resize(frame_bgr, (det_w, det_h), interpolation=cv2.INTER_AREA)
+                        inv_x = img_w / float(det_w)
+                        inv_y = img_h / float(det_h)
+                        raw_detections: list[Detection] = active_detector.detect(detect_frame)
+                        detections: list[Detection] = []
+                        for d in raw_detections:
+                            scaled_bbox = (
+                                int(round(d.bbox[0] * inv_x)),
+                                int(round(d.bbox[1] * inv_y)),
+                                int(round(d.bbox[2] * inv_x)),
+                                int(round(d.bbox[3] * inv_y)),
+                            )
+                            scaled_ctx = (
+                                (
+                                    int(round(d.context_bbox[0] * inv_x)),
+                                    int(round(d.context_bbox[1] * inv_y)),
+                                    int(round(d.context_bbox[2] * inv_x)),
+                                    int(round(d.context_bbox[3] * inv_y)),
+                                )
+                                if d.context_bbox
+                                else None
+                            )
+                            detections.append(
+                                d.model_copy(update={"bbox": scaled_bbox, "context_bbox": scaled_ctx})
+                            )
+                    else:
+                        detections = active_detector.detect(frame_bgr)
 
                     # Greedy IoU matching against currently active tracks in this shot
                     matched_track_indices: set[int] = set()
                     for det in detections:
                         bbox = clamp_bbox(det.bbox, img_w, img_h)
                         ctx_bbox = clamp_bbox(
-                            det.context_bbox if det.context_bbox else expand_bbox(bbox, img_w, img_h, scale=1.8),
+                            det.context_bbox if det.context_bbox else expand_bbox(bbox, img_w, img_h, scale=ctx_scale),
                             img_w,
                             img_h,
                         )
@@ -243,7 +367,7 @@ def extract_video_tracklets(
                             active_tracks.append(
                                 _ActiveTrack(
                                     track_id=next_track_id,
-                                    shot_id=shot_id,
+                                    shot_id=current_shot_id,
                                     last_bbox=bbox,
                                     last_sample_idx=sample_idx,
                                     observations=[obs],
@@ -261,6 +385,17 @@ def extract_video_tracklets(
                             still_active.append(trk)
                     active_tracks = still_active
                     sample_idx += 1
+                    total_sampled += 1
+                    if total_sampled % 200 == 0 and frame_count > 0:
+                        pct = 100.0 * frame_idx / float(frame_count)
+                        logger.info(
+                            "%s: %.0f%% (%d/%d frames, %d tracks)",
+                            vpath.name,
+                            pct,
+                            frame_idx,
+                            frame_count,
+                            len(finished_tracks) + len(active_tracks),
+                        )
 
                 frame_idx += 1
 
@@ -269,6 +404,23 @@ def extract_video_tracklets(
         cap.release()
         if owns_detector:
             active_detector.close()
+
+    # Optional micro-window slicing for brief/sparse event recall
+    if max_tracklet_seconds is not None and max_tracklet_seconds > 0:
+        sliced_tracks: list[_ActiveTrack] = []
+        slice_id = 0
+        for trk in sorted(
+            finished_tracks,
+            key=lambda t: (t.shot_id, t.observations[0].timestamp if t.observations else 0.0),
+        ):
+            sub_list, slice_id = _slice_track_into_micro_windows(
+                trk, max_tracklet_seconds, overlap_seconds, slice_id
+            )
+            for sub in sub_list:
+                sub.track_id = slice_id
+                slice_id += 1
+                sliced_tracks.append(sub)
+        finished_tracks = sliced_tracks
 
     # Persist keyframes and manifest
     tracklet_root.mkdir(parents=True, exist_ok=True)

@@ -43,9 +43,38 @@ class VerifierConfig(BaseModel):
     base_url: str | None = None
     api_key_env: str | None = None
     min_confidence: float = 0.65
-    max_concurrency: int = 4
+    max_concurrency: int = 8
+    requests_per_minute: float | None = None
     temperature: float = 0.0
     use_planner: bool = True
+
+
+class LongFormConfig(BaseModel):
+    """Optimizations for 1-hour+ videos (two-pass sampling, dedup, auto-distill, 50 GB cap)."""
+
+    enabled: bool = False
+    chunk_minutes: float = 10.0
+    coarse_fps: float = 0.5
+    detect_stride: int = 4
+    dedup_similarity_threshold: float = 0.92
+    auto_distill_min_tracklets: int = 40
+    max_vlm_calls: int | None = None
+    max_storage_gb: float = 50.0
+
+
+class TwoPassConfig(BaseModel):
+    enabled: bool = False
+    pass1_fps: float = 2.0
+    pass2_fps: float = 6.0
+    window_seconds: float = 2.0
+    window_overlap_seconds: float = 0.5
+    grid_size: int = 9
+    candidate_pad_seconds: float = 0.75
+    candidate_merge_gap_seconds: float = 1.5
+    tier1_top_fraction: float = 0.25
+    tier1_min_similarity: float = 0.25
+    tier2_recall_threshold: float = 0.12
+    max_near_misses: int = 10
 
 
 class TargetSpec(BaseModel):
@@ -65,6 +94,8 @@ class TargetSpec(BaseModel):
     exemplars: ExemplarConfig = Field(default_factory=ExemplarConfig)
     tier2: Tier2Config = Field(default_factory=Tier2Config)
     verifier: VerifierConfig = Field(default_factory=VerifierConfig)
+    two_pass: TwoPassConfig = Field(default_factory=TwoPassConfig)
+    longform: LongFormConfig = Field(default_factory=LongFormConfig)
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "TargetSpec":
@@ -152,6 +183,26 @@ class ClipSegment(BaseModel):
     evidence_crops: list[str] = Field(default_factory=list)
 
 
+class CandidateWindow(BaseModel):
+    window_id: str
+    video_path: str
+    start_ts: float
+    end_ts: float
+    pass1_score: float = 1.0
+    pass1_reason: str = ""
+    source_tracklet_ids: list[str] = Field(default_factory=list)
+
+
+class NearMiss(BaseModel):
+    tracklet_id: str
+    video_path: str
+    start_ts: float
+    end_ts: float
+    score: float
+    crop_path: str
+    reason: str = ""
+
+
 class RunManifest(BaseModel):
     run_id: str
     target_name: str
@@ -162,5 +213,9 @@ class RunManifest(BaseModel):
     total_tracklets: int
     observable_tracklets: int
     verified_positive_tracklets: int
+    two_pass_used: bool = False
+    pass1_windows_count: int = 0
+    pass1_candidates: list[CandidateWindow] = Field(default_factory=list)
+    near_misses: list[NearMiss] = Field(default_factory=list)
     clips: list[ClipSegment] = Field(default_factory=list)
     results: list[VerificationResult] = Field(default_factory=list)

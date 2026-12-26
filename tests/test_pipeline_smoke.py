@@ -354,3 +354,95 @@ def test_preset_discovery(tmp_path: Path) -> None:
     full_entry = next(v for k, v in presets.items() if "full_preset" in k)
     assert full_entry.sample_fps == 3.5
     assert full_entry.anchor == "face_nose"
+
+
+def test_two_pass_brief_sparse_event(tmp_path: Path) -> None:
+    vid = _write_synthetic_video(
+        tmp_path / "sparse_12s.mp4",
+        duration_s=12.0,
+        fps=15.0,
+        red_interval=(6.2, 6.9),
+        blue_interval=(1.0, 3.5),
+    )
+    target = TargetSpec(
+        name="brief_red_flash",
+        description="Brief red circular marker flash",
+        anchor="color_blob",
+        tier=0,
+        min_roi_px=40,
+        pad_seconds=0.25,
+        merge_gap_seconds=0.5,
+        verifier={"provider": "mock", "min_confidence": 0.5, "use_planner": False},
+        two_pass={
+            "enabled": True,
+            "pass1_fps": 3.0,
+            "pass2_fps": 6.0,
+            "window_seconds": 2.0,
+            "window_overlap_seconds": 0.5,
+            "grid_size": 4,
+            "candidate_pad_seconds": 0.5,
+            "candidate_merge_gap_seconds": 1.0,
+        },
+    )
+    manifest = run_pipeline(
+        videos=[vid],
+        target=target,
+        cache_dir=tmp_path / "cache",
+        output_dir=tmp_path / "outputs",
+        verifier=MockVerifier(),
+    )
+    assert manifest.two_pass_used is True
+    assert manifest.pass1_windows_count == 1
+    assert len(manifest.clips) == 1
+    clip = manifest.clips[0]
+    assert clip.start_ts <= 6.2 + 0.15
+    assert clip.end_ts >= 6.9 - 0.15
+    assert clip.side_by_side_clip is not None
+    assert Path(clip.side_by_side_clip).exists()
+    assert len(manifest.near_misses) >= 1
+
+
+def test_two_pass_tier1_near_misses(tmp_path: Path) -> None:
+    vid = _write_synthetic_video(
+        tmp_path / "sparse_t1.mp4",
+        duration_s=12.0,
+        fps=15.0,
+        red_interval=(6.2, 6.9),
+        blue_interval=(1.0, 3.5),
+    )
+    ex_path = tmp_path / "red_exemplar.jpg"
+    cv2.imwrite(str(ex_path), np.full((64, 64, 3), (20, 20, 235), dtype=np.uint8))
+
+    target = TargetSpec(
+        name="brief_red_t1",
+        description="Red marker matching exemplar",
+        anchor="color_blob",
+        tier=1,
+        min_roi_px=40,
+        exemplars={"positive": [str(ex_path)]},
+        tier2={"embedder": "color_hog"},
+        verifier={"provider": "mock", "min_confidence": 0.5, "use_planner": False},
+        two_pass={
+            "enabled": True,
+            "pass1_fps": 3.0,
+            "pass2_fps": 6.0,
+            "window_seconds": 2.0,
+            "window_overlap_seconds": 0.5,
+            "tier1_top_fraction": 0.20,
+            "tier1_min_similarity": 0.85,
+            "max_near_misses": 10,
+        },
+    )
+    manifest = run_pipeline(
+        videos=[vid],
+        target=target,
+        cache_dir=tmp_path / "cache",
+        output_dir=tmp_path / "outputs",
+        verifier=MockVerifier(),
+        embedder=ColorHogEmbedder(),
+        skip_export=True,
+    )
+    assert manifest.two_pass_used is True
+    assert manifest.verified_positive_tracklets >= 1
+    assert len(manifest.near_misses) >= 1
+    assert all(np.isfinite(nm.score) for nm in manifest.near_misses)

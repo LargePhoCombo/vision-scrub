@@ -1,0 +1,39 @@
+# Long-form (1-hour+ video) Hybrid Gemini API TargetSpec template
+name: longform_target
+description: "Replace with your target visual characteristic (e.g. mole on nose, red fingernails, specific hand pose)"
+anchor: face
+temporal_mode: static
+tier: auto
+
+sample_fps: 2.0
+min_roi_px: 48
+max_keyframes: 4
+pad_seconds: 0.5
+merge_gap_seconds: 1.0
+side_by_side_crop: true
+refine_boundaries: true
+refine_step_seconds: 0.25
+
+longform:
+  enabled: true
+  chunk_minutes: 10.0
+  coarse_fps: 0.5
+  detect_stride: 4
+  dedup_similarity_threshold: 0.92
+  auto_distill_min_tracklets: 40
+  max_storage_gb: 50.0
+
+tier2:
+  embedder: auto
+  dinov2_model: facebook/dinov2-small
+  auto_reject_below: 0.15
+  auto_accept_above: 0.98
+  auto_distill_fraction: 0.15
+
+verifier:
+  provider: gemini
+  model: gemini-3.5-flash-lite
+  min_confidence: 0.65
+  max_concurrency: 10
+  temperature: 0.0
+  use_planner: true

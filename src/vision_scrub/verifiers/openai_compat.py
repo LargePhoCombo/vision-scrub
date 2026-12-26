@@ -11,11 +11,13 @@ from PIL import Image
 from vision_scrub.schemas import TargetSpec, Tracklet, VerifierConfig, VerificationResult, VisualRubric
 from vision_scrub.verifiers.base import (
     BaseVerifier,
+    build_pass1_triage_prompt,
     build_planner_prompt,
     build_verifier_prompt,
     extract_json_dict,
     image_to_jpeg_bytes,
     make_contact_sheet,
+    make_numbered_triage_grid,
 )
 
 logger = logging.getLogger(__name__)
@@ -118,6 +120,21 @@ class OpenAICompatibleVerifier(BaseVerifier):
 
         raw = self._chat_with_retry(parts)
         return self._parse_verification(tracklet.tracklet_id, raw, target.resolved_tier())
+
+    def triage_grid(
+        self,
+        target: TargetSpec,
+        items: list[tuple[int, str, float]],
+    ) -> tuple[set[int], dict[int, str]]:
+        if not items:
+            return set(), {}
+        grid = make_numbered_triage_grid(items)
+        parts: list[dict] = [
+            {"type": "text", "text": build_pass1_triage_prompt(target, len(items))},
+            {"type": "image_url", "image_url": {"url": _img_to_data_url(grid)}},
+        ]
+        raw = self._chat_with_retry(parts)
+        return self._parse_triage_grid(raw, {num for num, _, _ in items})
 
     def health_check(self) -> tuple[bool, str]:
         try:

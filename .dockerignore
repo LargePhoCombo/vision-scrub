@@ -7,6 +7,7 @@ __pycache__/
 .env
 cache/
 outputs/
+runs/
 classifiers/
 input/
 *.mp4
